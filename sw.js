@@ -1,9 +1,12 @@
-const CACHE_NAME = 'pneuservis-v33';
+const CACHE_NAME = 'pneuservis-v34';
 const ASSETS = [
   './',
   './index.html',
   './style.css',
   './app.js',
+  './eet.js',
+  './eet-pokladna.js',
+  './lib/forge.min.js',
   './config.json',
   './lib/jspdf.umd.min.js',
   './lib/qrcode.min.js',
@@ -13,7 +16,7 @@ const ASSETS = [
 ];
 
 // Soubory ktere se maji vzdy nacitat ze serveru (network-first)
-const NETWORK_FIRST = ['config.json', 'app.js', 'style.css', 'index.html'];
+const NETWORK_FIRST = ['config.json', 'app.js', 'eet.js', 'eet-pokladna.js', 'style.css', 'index.html'];
 
 self.addEventListener('install', event => {
   event.waitUntil(

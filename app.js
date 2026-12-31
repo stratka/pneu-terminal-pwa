@@ -3129,6 +3129,7 @@ async function showFinishDialog() {
     return;
   }
 
+  const platbaHtml = await eetPlatbaHtml();
   const div = document.createElement('div');
   div.className = 'finish-dialog';
   div.style.cssText = 'max-height:90vh;overflow-y:auto;';
@@ -3177,6 +3178,7 @@ async function showFinishDialog() {
       <div style="font-size:11px;color:var(--text-muted);font-style:italic;margin-top:4px;">(naskenujte v bankovni aplikaci)</div>
       <div id="finish-spayd-debug" style="font-size:10px;color:#666;margin-top:6px;word-break:break-all;"></div>
     </div>
+    ${platbaHtml}
     <button class="btn btn-green" id="finish-confirm" style="font-size:16px;padding:12px 40px;margin-top:6px;">POTVRDIT</button>
   `;
 
@@ -3212,6 +3214,8 @@ async function showFinishDialog() {
   regenerateQR();
   div.querySelector('#finish-spz').addEventListener('input', regenerateQR);
 
+  eetPlatbaZapoj(div);
+
   // Udaje zakaznika - toggle formular
   div.querySelector('#finish-customer-btn').onclick = () => {
     const form = div.querySelector('#finish-customer-form');
@@ -3245,6 +3249,10 @@ async function showFinishDialog() {
   div.querySelector('#finish-confirm').onclick = async () => {
     const spz = div.querySelector('#finish-spz').value.trim().toUpperCase();
     if (!spz) { alert('Zadejte prosim SPZ vozidla.'); return; }
+
+    const platbaBox = div.querySelector('#finish-platba');
+    const platba = platbaBox ? platbaBox.dataset.vybrano : undefined;
+    if (platbaBox && !platba) { alert('Vyberte, jak zákazník platí.'); return; }
 
     const doPrint = div.querySelector('#finish-print').checked;
 
@@ -3284,10 +3292,23 @@ async function showFinishDialog() {
       customer: (customer.name || customer.ico) ? customer : undefined,
       stav: 'dokoncena',
       vs,   // variabilni symbol QR platby — at jde platbu z banky priradit k zakazce
+      platba,   // hotove / qr / karta / prevod (jen se zapnutym EET)
       _backed_up: false,
     };
+    const potvrzeni = div.querySelector('#finish-confirm');
+    potvrzeni.disabled = true;   // dvojklik nesmi zalozit dve zakazky ani dve trzby
     const orderId = await db.addOrder(order);
     order.id = orderId;
+
+    // EET: hotovost, QR i karta u pultu se eviduji hned; faktura placena pozdeji prevodem ne.
+    // Kdyz odpoved neprijde do limitu, trzba zustane ve fronte a dilna neceka.
+    let eet = null;
+    if (platba && platba !== 'prevod' && total > 0) {
+      try {
+        eet = await eetZaloz({ cislo: String(vs), castka: total, spz, platba });
+        if (eet) { potvrzeni.textContent = 'POSÍLÁM DO EET…'; order.eet = eet.id; db._db.transaction('orders', 'readwrite').objectStore('orders').put(order); eet = await eetOdesli(eet); }
+      } catch (e) { console.error('EET:', e); alert('EET: tržbu se nepovedlo založit (' + e.message + '). Zaevidujte ji v aplikaci MOJE eet.'); }
+    }
 
     // Zalohovat na GitHub (async, nezdrzuje UI)
     backupOrderToGitHub(order).then(() => {
@@ -3299,7 +3320,7 @@ async function showFinishDialog() {
 
     clearCart();
     closeModal(overlay);
-    alert(`Objednavka pro ${spz} byla dokoncena!`);
+    alert(`Objednavka pro ${spz} byla dokoncena!${eet ? '\n\n' + eetPopis(eet) : ''}`);
   };
 }
 
@@ -3339,8 +3360,16 @@ async function showQuickOrders() {
           <div style="font-weight:700;font-size:14px;color:var(--accent-yellow);">${o.celkem || 0} Kc</div>
           <div style="font-size:11px;color:var(--text-muted);">${o.faktura || 'bez faktury'}</div>
         </div>
+        ${o.eet ? '<button class="btn btn-red qo-storno-btn" style="margin-left:10px;font-size:12px;padding:6px 12px;white-space:nowrap;">STORNO</button>' : ''}
         <button class="btn btn-green qo-invoice-btn" style="margin-left:10px;font-size:12px;padding:6px 12px;white-space:nowrap;">${o.faktura ? 'ZNOVU' : 'FAKTURA'}</button>
       `;
+      const stornoBtn = row.querySelector('.qo-storno-btn');
+      if (stornoBtn) stornoBtn.onclick = async () => {
+        stornoBtn.disabled = true;
+        const s = await eetStorno(o.eet).catch(e => { alert('EET: storno se nepovedlo (' + e.message + ').'); return null; });
+        if (s) alert(`Storno ${s.t.celk_trzba} Kč. ${eetPopis(s)}`);
+        stornoBtn.disabled = false;
+      };
       row.querySelector('.qo-invoice-btn').onclick = async (e) => {
         const btn = e.target;
         btn.disabled = true;
@@ -3693,6 +3722,7 @@ function openAdminStandalone() {
       <button class="admin-tab" data-tab="invoices">Faktury</button>
       <button class="admin-tab" data-tab="protocols">Protokoly</button>
       <button class="admin-tab" data-tab="blank_protocol">Prazdny protokol</button>
+      <button class="admin-tab" data-tab="eet">EET</button>
       <button class="admin-tab" data-tab="password">Zmena hesla</button>
     </div>
     <div style="display:flex;justify-content:flex-end;gap:8px;margin:8px 0;">
@@ -3771,6 +3801,7 @@ function renderAdminTab(tabName, container, overlay) {
   else if (tabName === 'invoices') renderAdminInvoices(container);
   else if (tabName === 'protocols') renderAdminProtocols(container);
   else if (tabName === 'blank_protocol') renderAdminBlankProtocol(container);
+  else if (tabName === 'eet') renderAdminEET(container);
   else if (tabName === 'password') renderAdminPassword(container);
 }
 
@@ -5014,7 +5045,9 @@ async function init() {
     openAdminStandalone();
   } else {
     // Hlavni okno — poslouchat na zmeny z adminu
+    eetStart();
     adminChannel.onmessage = async (e) => {
+      if (e.data === 'eet') { eetStitek(); eetFronta(true); }
       if (e.data === 'reload') {
         // Znovu nacist data z IndexedDB a prekreslat
         services = await db.getKV('services') || services;
