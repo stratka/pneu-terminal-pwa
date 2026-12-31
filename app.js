@@ -543,7 +543,7 @@ function createPDF() {
 // drive si kazdy pristroj pocital sam a tablet s mobilem od 26. 10. vydaly 15 cisel
 // OB-2026 dvakrat. Stejne jako u VS hlida soubeh GitHub podle sha (409/422) a druhy
 // pristroj si vezme dalsi cislo. Kazda firma ma vlastni radu: FO Stratil (FA-),
-// Sportistika (SP-) a FO Baar (OB-) se nesmi michat; rok je soucasti rady, takze
+// Sportistika (SP-), FO Baar (OB-) a STRATOSFERA (ST-) se nesmi michat; rok je soucasti rady, takze
 // v novem roce zacne rada od 0001. Bez internetu (nebo bez tokenu) vraci null
 // a faktura se nevystavi.
 const FAKTURA_DATA_PATH = 'faktura_counter.json';
@@ -551,27 +551,32 @@ const FAKTURA_DATA_PATH = 'faktura_counter.json';
 // nezacne od 1 (OB-2026-0027 je posledni pouzite k 19. 11. 2026).
 const FAKTURA_RADA_MIN = { 'OB-2026': 27 };
 
-function fakturaRada() {
-  const fo = !settings.ico || settings.ico === '70620555';
-  const pismena = fo ? 'FA' : settings.ico === '87162296' ? 'OB' : 'SP';
-  return `${pismena}-${new Date().getFullYear()}`;
+function fakturaPismena(firma = settings) {
+  if (!firma.ico || firma.ico === '70620555') return 'FA';
+  if (firma.ico === '87162296') return 'OB';
+  if (firma.ico === '03067556') return 'ST';
+  return 'SP';
+}
+
+function fakturaRada(firma = settings) {
+  return `${fakturaPismena(firma)}-${new Date().getFullYear()}`;
 }
 
 // Nejvyssi cislo rady, ktere zna tenhle pristroj. Stare lokalni pocitadlo (do v3.7)
 // nemelo rok a pocitalo jen v roce 2026, proto se bere jen pro rady 2026.
-async function fakturaLokalniMax(rada) {
+async function fakturaLokalniMax(rada, firma = settings) {
   let n = parseInt(await db.getKV(`invoice_posledni_${rada}`, 0)) || 0;
   if (rada.endsWith('-2026')) {
-    const fo = !settings.ico || settings.ico === '70620555';
-    const stary = fo ? 'invoice_counter' : `invoice_counter_${settings.ico}`;
+    const fo = !firma.ico || firma.ico === '70620555';
+    const stary = fo ? 'invoice_counter' : `invoice_counter_${firma.ico}`;
     n = Math.max(n, parseInt(await db.getKV(stary, 0)) || 0);
   }
   return n;
 }
 
-async function pridelitCisloFaktury() {
-  const rada = fakturaRada();
-  const minimum = Math.max(FAKTURA_RADA_MIN[rada] || 0, await fakturaLokalniMax(rada));
+async function pridelitCisloFaktury(firma = settings) {
+  const rada = fakturaRada(firma);
+  const minimum = Math.max(FAKTURA_RADA_MIN[rada] || 0, await fakturaLokalniMax(rada, firma));
   let n = null;
   if (IS_LOCAL_TEST) {
     n = Math.max(minimum, parseInt(localStorage.getItem(`faktura_test_${rada}`) || '0')) + 1;
@@ -611,8 +616,8 @@ async function pridelitCisloFaktury() {
   // Stare pocitadlo se drzi taky, at ani navrat na v3.7 nevyda uz pouzite cislo.
   await db.setKV(`invoice_posledni_${rada}`, n);
   if (rada.endsWith('-2026')) {
-    const fo = !settings.ico || settings.ico === '70620555';
-    const stary = fo ? 'invoice_counter' : `invoice_counter_${settings.ico}`;
+    const fo = !firma.ico || firma.ico === '70620555';
+    const stary = fo ? 'invoice_counter' : `invoice_counter_${firma.ico}`;
     if ((parseInt(await db.getKV(stary, 0)) || 0) < n) await db.setKV(stary, n);
   }
   return `${rada}-${String(n).padStart(4, '0')}`;
@@ -1470,9 +1475,9 @@ function showIconPicker(currentIcon, callback) {
 // ---------------------------------------------------------------------------
 // SPAYD QR
 // ---------------------------------------------------------------------------
-function generateSpayd(iban, amount, currency, message, vs) {
+function generateSpayd(iban, amount, currency, message, vs, firma = settings) {
   const cleanIban = iban.replace(/\s/g, '');
-  const bic = (settings.banka_bic || '').replace(/\s/g, '');
+  const bic = (firma.banka_bic || '').replace(/\s/g, '');
   const parts = ['SPD*1.0'];
   parts.push(`ACC:${cleanIban}${bic ? '+' + bic : ''}`);
   parts.push(`AM:${amount.toFixed(2)}`);
@@ -3110,6 +3115,8 @@ async function showFinishDialog() {
     return;
   }
 
+  await migraceStratosfera();   // QR musi mit spravny ucet i v appce otevrene pres pulnoc
+
   const total = getTotal();
   const tlacitko = document.getElementById('btn-finish');
   if (tlacitko) tlacitko.disabled = true;
@@ -3341,8 +3348,10 @@ async function showQuickOrders() {
         const items = (o.polozky || []).map(p => ({ name: p.name, price: p.price, qty: p.qty || 1 }));
         // ZNOVU vytiskne fakturu pod jejim cislem; nove cislo jen u zakazky bez faktury
         // (nebo s fakturou ze starsi rady, napr. SP-, kdy se meni udaje firmy)
-        const stejnaRada = o.faktura && o.faktura.startsWith(fakturaRada() + '-');
-        const invoiceNo = await generateInvoicePDF(o.spz || '', o.celkem || 0, items, o.customer || {}, stejnaRada ? o.faktura : null);
+        // Fakturu vystavuje firma, ktera zakazku delala (do 31. 12. 2026 FO Baar)
+        const firma = firmaZakazky(o);
+        const stejnaRada = o.faktura && o.faktura.startsWith(fakturaPismena(firma) + '-');
+        const invoiceNo = await generateInvoicePDF(o.spz || '', o.celkem || 0, items, o.customer || {}, stejnaRada ? o.faktura : null, firma);
         if (!invoiceNo) {
           alert(FAKTURA_BEZ_CISLA);
           btn.textContent = o.faktura ? 'ZNOVU' : 'FAKTURA';
@@ -3373,10 +3382,10 @@ async function showQuickOrders() {
 // ---------------------------------------------------------------------------
 // cislo = uz vystavene cislo (tisk znovu); bez nej se prideli nove. Vraci null,
 // kdyz cislo nejde pridelit — PDF pak nevznikne.
-async function generateInvoicePDF(spz, total, items, customer, cislo) {
-  const invoiceNo = cislo || await pridelitCisloFaktury();
+async function generateInvoicePDF(spz, total, items, customer, cislo, firma = settings) {
+  const invoiceNo = cislo || await pridelitCisloFaktury(firma);
   if (!invoiceNo) return null;
-  const s = settings;
+  const s = firma;
   const today = todayStr();
   const due = dueStr();
   const isVatPayer = !!(s.dic);  // platce DPH jen pokud ma DIC
@@ -3493,7 +3502,7 @@ async function generateInvoicePDF(spz, total, items, customer, cislo) {
   const spayd = generateSpayd(
     s.banka_iban || '', total, s.mena || 'CZK',
     `Faktura ${invoiceNo}`,
-    invoiceNo.replace('FA-', '').replace(/-/g, '')
+    invoiceNo.replace('FA-', '').replace(/-/g, ''), s
   );
   try {
     const qrCanvas = document.createElement('canvas');
@@ -4893,6 +4902,10 @@ async function init() {
   await migraceKlimatizace();
   await migraceSportistika();
   await migraceBaar();
+  await migraceStratosfera();
+  // Appka zustava na tabletu otevrena i pres noc, prepnuti se proto zkousi prubezne
+  setInterval(migraceStratosfera, 60 * 1000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) migraceStratosfera(); });
   await migraceCenik2026_10();
 
   // Vzdy stahnout customSvgIcons z GitHubu na pozadi (aby se aktualizovaly i bez reset IndexedDB)
@@ -5094,6 +5107,39 @@ async function migraceBaar() {
     await db.setKV('settings', settings);
   }
   await db.setKV('migrace_baar_2026_10', true);
+}
+
+// Od 1. 1. 2027 vede pneuservis STRATOSFERA s.r.o., neplatce DPH (Tomas 31. 12. 2026,
+// udaje z obchodniho rejstriku, DPH overeno v registru platcu). Do pulnoci 31. 12. bezi
+// dal FO Baar, prepne se to samo podle data. Bez priznaku „hotovo" schvalne: kdyby
+// otevrene okno administrace ulozilo stare udaje, prepne se to znovu.
+const STRATOSFERA_OD = new Date(2027, 0, 1);
+const FIRMA_BAAR = {
+  firma: 'Ondřej Baar', ico: '87162296', dic: '',
+  adresa: 'Václava Jiřikovského 145/40, 700 30 Ostrava-Dubina',
+  rejstrik: '',
+  banka_iban: 'CZ8655000000009195549001', banka_bic: 'RZBCCZPP',
+};
+const FIRMA_STRATOSFERA = {
+  firma: 'STRATOSFERA s.r.o.', ico: '03067556', dic: '',
+  adresa: 'U Nové školy 1215/81, 700 30 Ostrava-Hrabůvka',
+  rejstrik: 'C 59249 vedená u Krajského soudu v Ostravě',
+  banka_iban: 'CZ1920100000002100611086', banka_bic: 'FIOBCZPPXXX',
+};
+async function migraceStratosfera() {
+  if (new Date() < STRATOSFERA_OD) return;
+  if (!settings || !['87162296', '04886879', '70620555'].includes(settings.ico)) return;
+  Object.assign(settings, FIRMA_STRATOSFERA);
+  await db.setKV('settings', settings);
+}
+
+// Zakazku z roku 2026 fakturuje i po prechodu FO Baar (vcetne jeho uctu v QR).
+function firmaZakazky(o) {
+  const m = String((o && o.datum) || '').match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})/);
+  if (m && settings.ico === FIRMA_STRATOSFERA.ico && new Date(+m[3], +m[2] - 1, +m[1]) < STRATOSFERA_OD) {
+    return Object.assign({}, settings, FIRMA_BAAR);
+  }
+  return settings;
 }
 
 // Cenik prezuti podle webu ovapneu.cz (28. 10. 2026, Tomas): plech a ALU +100,

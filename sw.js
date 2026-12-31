@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pneuservis-v32';
+const CACHE_NAME = 'pneuservis-v33';
 const ASSETS = [
   './',
   './index.html',
